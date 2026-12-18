@@ -319,7 +319,7 @@ async function ocrRun(){
     OCR = {busy:false, file:name, msg: res.code === "OCR_EMPTY"
       ? "この写真からは文字を読み取れませんでした。金額などは下の欄に入れてください。" + askDesk
       : res.code === "NOT_RECEIPT"
-      ? "この写真は、1回の支払いの領収書・レシートではないようです（利用履歴や明細の一覧など）。1回分ずつ、金額・日付・相手先を下の欄に入れてください。"
+      ? "この写真は、1回の支払いの領収書・レシートではないようです（利用履歴や明細の一覧など）。カードの利用明細なら「一覧読み込み」から読み込むと、1件ずつに分けて記録できます。"
       : "読み取れませんでした。" + (res.message || "") + " 金額などは下の欄に入れてください。"};
     drawRec(); return;
   }
@@ -436,6 +436,221 @@ function recordHistory(){
   drawRec(); drawLedger(); drawYears();
   say(`${pick.length}件を交通費として記録しました。`);
   window.scrollTo({top:0,behavior:"smooth"});
+}
+
+/* ═══════════════ カードの利用明細の一覧読み込み（2026-12-18 追加） ═══════════════
+   領収書・レシートの「一覧読み込み」で、カードの利用明細（PDF・画像）や利用履歴を読み、1件ずつに分けて記録する。
+   ・ファイルはドライブの 利用者/<自分>/領収書/<年>/ に置き、記録した全部の行に同じファイルを付ける
+   ・費目は Gemini が選んだ候補を最初に入れておき、行ごとに直せる
+   ・台帳にすでにある記録と日付・金額が同じ行は、その記録の中身を添えて「登録済みと同じ日付・金額」と出し、はじめはチェックを外す */
+var LIST = null;   /* {busy, msg, owner, token, fid, receiptId, kind:"pdf"|"image", card, rows, pay, used} */
+const MAX_PDF = 10 * 1024 * 1024;
+const LIST_OK = ["purchase", "fee", "ride", "other"];            /* 記録できる種類 */
+const LIST_KIND = {refund:"返品・返金（経費にしない）", charge:"チャージ（経費にしない）"};
+
+function readAsDataUrl(file){
+  return new Promise((res, rej) => {
+    const r = new FileReader();
+    r.onload = () => res(String(r.result));
+    r.onerror = () => rej(r.error || new Error("ファイルを読めませんでした"));
+    r.readAsDataURL(file);
+  });
+}
+
+async function listRun(file){
+  if(LIST && LIST.busy) return;
+  closeList(true);
+  const owner = ME.email, token = {};
+  LIST = {busy:true, msg:"読み込み中…", owner, token, rows:[], pay:"card", used:0, card:""};
+  drawRec();
+  const stale = () => !LIST || LIST.token !== token || ME.email !== owner;
+  const fail = m => { if(stale()) return; LIST.busy = false; LIST.msg = m; drawRec() };
+  const pdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name || "");
+  let data, rid = null;
+  try{
+    if(pdf){
+      if(file.size > MAX_PDF) return fail(`PDF が大きすぎます（${(file.size/1024/1024).toFixed(1)}MB）。10MB までにしてください（ページを分けて保存するなど）。`);
+      data = (await readAsDataUrl(file)).split(",")[1] || "";
+    } else {
+      /* 明細は文字が細かいので、領収書（長辺1,600px）より大きく送る */
+      const im = await shrink(file, 3200, 0.85);
+      rid = uid();
+      await putShot({id:rid, data:im.data, w:im.w, h:im.h, size:im.data.length, at:today()}, owner);
+      data = im.data.split(",")[1] || "";
+    }
+  }catch(e){ return fail(e.message || "ファイルを読み込めませんでした。") }
+  if(stale()){ if(rid) shotDel(rid, owner); return }
+  LIST.receiptId = rid; LIST.kind = pdf ? "pdf" : "image";
+  LIST.msg = "ドライブへ送っています…"; drawRec();
+  let up;
+  try{ up = await api("uploadReceipt", {data, date: today(), recId: uid(), kind: pdf ? "pdf" : "jpeg"}) }
+  catch(e){ up = {ok:false, message: driveErr(e)} }
+  if(stale()){ if(up.ok && ME.email === owner) trashLater(up.fileId); if(rid) shotDel(rid, owner); return }
+  if(!up.ok){
+    if(rid) shotDel(rid, owner);
+    LIST.receiptId = null;
+    return fail("ドライブへ送れませんでした。" + (up.message || "") + " 電波のよい場所で、もう一度選んでください。");
+  }
+  LIST.fid = up.fileId;
+  if(rid){ const rec = await shotGet(rid); if(rec){ rec.driveId = up.fileId; rec.name = up.name; await putShot(rec, owner).catch(()=>{}) } }
+  if(stale()) return;
+  LIST.msg = "明細を読み取っています。件数が多いと1分ほどかかります…"; drawRec();
+  let res;
+  try{ res = await api("ocrList", {fileId: up.fileId, cats: CATS.map(c => ({id:c.id, n:`${c.n}（${c.s}）`}))}) }
+  catch(e){ res = {ok:false, message: driveErr(e)} }
+  if(stale()) return;
+  LIST.busy = false;
+  if(!res.ok){
+    LIST.msg = res.code === "NOT_STATEMENT"
+      ? "カードの利用明細・利用履歴として読み取れませんでした。1回分の領収書・レシートは「撮る・選ぶ」から読み込んでください。"
+      : "読み取れませんでした。" + (res.message || "");
+    drawRec(); return;
+  }
+  LIST.card = String(res.card || "").slice(0, 40);
+  LIST.rows = listRows(res.rows || []);
+  const n = LIST.rows.filter(r => r.ok).length, dup = LIST.rows.filter(r => r.dup).length;
+  LIST.msg = `${LIST.card ? LIST.card + "の" : ""}明細を ${LIST.rows.length} 件に分けました（記録できるもの ${n} 件）。`
+    + (dup ? `うち ${dup} 件は、台帳にある記録と日付・金額が同じです。重ならないか確かめてください（はじめはチェックを外しています）。` : "")
+    + "費目を確かめて、記録する行を選んでください。";
+  drawRec();
+}
+
+/* 台帳にある記録と日付・金額が同じ行に、その記録の id を付ける（1件の記録は1行にだけ当てる） */
+function listRows(rows){
+  const used = new Set();
+  return rows.map(r => {
+    const date = histDate(r.date);
+    const ok = !!date && LIST_OK.includes(r.kind);
+    const cat = r.kind === "ride" ? "transport" : (CATS.some(c => c.id === r.cat) ? r.cat : "other");
+    const row = {date, kind:r.kind, payee:String(r.payee || ""), from:r.from || "", to:r.to || "",
+                 amount:Math.round(+r.amount || 0), cat, ok, dup:null, done:false, on:false};
+    if(ok){
+      const hit = D.entries.find(e => !used.has(e.id) && e.date === date && +e.amount === row.amount);
+      if(hit){ used.add(hit.id); row.dup = hit.id }
+      row.on = !row.dup;
+    }
+    return row;
+  });
+}
+
+function listPanel(){
+  const L = LIST;
+  const box = el(`<div style="margin-top:12px"></div>`);
+  const rows = L.rows || [];
+  const canPick = rows.filter(r => r.ok && !r.done);
+  if(canPick.some(r => r.kind !== "ride")){
+    const pay = el(`<div class="q" style="margin:0 0 12px"><div class="qlab">このカードの支払方法</div><div class="seg"></div></div>`);
+    [["card","事業用カード"],["cash","個人カード（現金・個人カード）"]].forEach(([v, l]) => {
+      const b = el(`<button aria-pressed="${L.pay === v}">${esc(l)}</button>`);
+      b.onclick = () => { L.pay = v; drawRec() };
+      pay.querySelector(".seg").appendChild(b);
+    });
+    box.appendChild(pay);
+  }
+  if(canPick.length > 1){
+    const bar = el(`<div style="display:flex;gap:8px;margin:0 0 8px"><button class="ghost" style="padding:6px 10px;font-size:12px">すべて選ぶ</button><button class="ghost" style="padding:6px 10px;font-size:12px">すべて外す</button></div>`);
+    const [all, none] = bar.querySelectorAll("button");
+    all.onclick = () => { canPick.forEach(r => r.on = true); drawRec() };
+    none.onclick = () => { canPick.forEach(r => r.on = false); drawRec() };
+    box.appendChild(bar);
+  }
+  const w = el(`<div class="card"><ul class="hist"></ul></div>`);
+  const ul = w.querySelector("ul");
+  const groups = [...new Set(CATS.map(c => c.g))];
+  const catOpts = sel => groups.map(g => `<optgroup label="${esc(g)}">${
+    CATS.filter(c => c.g === g).map(c => `<option value="${c.id}"${c.id === sel ? " selected" : ""}>${esc(c.n)}（${esc(c.s)}）</option>`).join("")}</optgroup>`).join("");
+  rows.forEach(r => {
+    const pickable = r.ok && !r.done;
+    const ride = r.kind === "ride";
+    const title = ride ? (routeOf(r) || "乗車") : (r.payee || "（利用先なし）");
+    const hit = r.dup ? D.entries.find(e => e.id === r.dup) : null;
+    const tag = r.done ? `<span class="tag" style="color:var(--ok);border:1px solid var(--ok-line);background:var(--ok-soft)">記録しました</span>`
+      : hit ? `<span class="tag" style="color:var(--warn);border:1px solid var(--warn-line);background:var(--warn-soft)">登録済みと同じ日付・金額</span>` : "";
+    const li = el(`<li style="flex-wrap:wrap${hit && !r.done ? ";background:var(--warn-soft)" : ""}">
+      ${pickable ? `<input type="checkbox" style="width:20px;height:20px;flex:0 0 auto"${r.on ? " checked" : ""}>` : `<span style="width:20px;flex:0 0 auto"></span>`}
+      <span class="hbody"><span class="ht">${esc(title)}${tag}</span>
+      <span class="hs">${esc(r.date || "日付不明")}${!r.ok ? " ・ " + esc(LIST_KIND[r.kind] || "日付が読めないため、手で入れてください") : r.kind === "fee" ? " ・ 年会費・手数料" : ""}</span></span>
+      <span class="hamt"${r.ok ? "" : ` style="color:var(--ink3)"`}>${r.kind === "refund" ? "−" : ""}${yen(r.amount)}</span></li>`);
+    if(hit && !r.done){
+      li.appendChild(el(`<div class="qhint" style="flex:0 0 calc(100% - 31px);margin:4px 0 0 31px;color:var(--ink2)">台帳の記録：${esc(hit.date)} ・ ${esc(hit.kamoku || "")}${hit.payee ? " ・ " + esc(hit.payee) : ""}${hit.memo ? " ・ " + esc(String(hit.memo).slice(0, 30)) : ""} ・ ${yen(hit.amount)}<br>同じ支払いなら、チェックを外したままにしてください。</div>`));
+    }
+    if(pickable && !ride){
+      const s = el(`<select class="yearsel" style="flex:0 0 calc(100% - 31px);max-width:calc(100% - 31px);margin:6px 0 0 31px">${catOpts(r.cat)}</select>`);
+      s.onchange = e => { r.cat = e.target.value };
+      li.appendChild(s);
+    }
+    const cb = li.querySelector("input");
+    if(cb) cb.onchange = () => { r.on = cb.checked; drawListBtn() };
+    ul.appendChild(li);
+  });
+  box.appendChild(w);
+  const btn = el(`<button class="go" id="listSave" style="margin-top:12px"></button>`);
+  btn.onclick = recordList;
+  const close = el(`<button class="ghost" style="margin-top:8px;width:100%">一覧を閉じる</button>`);
+  close.onclick = async () => {
+    if(!L.used && !await ask("まだ1件も記録していません。一覧を閉じると、読み込んだ明細のファイルはドライブのゴミ箱へ移します。", "閉じる")) return;
+    closeList();
+  };
+  box.appendChild(btn); box.appendChild(close);
+  box.appendChild(el(`<p class="qhint" style="margin:8px 0 0">費目は読み取ったときの候補です。違っていれば行ごとに直してください。判定は各費目の最初の答えで出し、摘要は「（カード名）の利用明細より」で記録します。だれと・何のための支出かは、あとで台帳の各行の「更新」から質問に答え直し、摘要に足してください。</p>`));
+  return box;
+}
+function drawListBtn(){
+  const b = $("listSave"); if(!b || !LIST) return;
+  const n = (LIST.rows || []).filter(r => r.on && r.ok && !r.done).length;
+  b.textContent = n ? `選んだ ${n} 件を台帳に記録する` : "記録する行を選んでください";
+  b.disabled = !n;
+}
+function recordList(){
+  const L = LIST;
+  if(!L || L.busy || !L.fid || ME.email !== L.owner) return;
+  const pick = L.rows.filter(r => r.on && r.ok && !r.done && r.date);
+  if(!pick.length) return;
+  const keep = REC;
+  pick.forEach(r => {
+    const ride = r.kind === "ride";
+    REC = Object.assign(blankRec(), {catId: ride ? "transport" : r.cat, date:r.date, amount:r.amount});
+    resetAns();
+    REC.ans.pay = ride ? "cash" : L.pay;
+    const {a, v} = computeJudge();
+    const ratio = a.mix === "mixed" ? (+a.ratio || 0) : 100;
+    const off = NOT_EXPENSE.includes(REC.kamoku);
+    const id = uid();
+    /* 乗車は、交通系ICカードの利用履歴（§16）と同じ書き方にそろえる */
+    D.entries.push({id, date:r.date, amount:r.amount, ratio, biz: off ? 0 : Math.floor(r.amount * ratio / 100), kamoku:REC.kamoku,
+      payee: ride ? (r.from && r.to ? "電車" : "交通") + "（SF）" + routeOf(r) : r.payee.slice(0, 60),
+      memo: ride ? `SF（電子マネー）利用履歴より。1回分（${r.amount.toLocaleString("ja-JP")}円）` : `${L.card || "カード"}の利用明細より`,
+      catName: catOf().n, verdict:v, receiptId: L.receiptId || null, photoId: L.fid, ans:Object.assign({}, REC.ans)});
+    r.done = true; r.on = false; r.dup = id;
+  });
+  L.used += pick.length;
+  REC = keep;
+  saveD(); drawRec(); drawLedger(); drawYears();
+  say(`${pick.length}件を台帳に記録しました。`);
+}
+/* 一覧を閉じる。1件も記録していなければ、送ったファイルをドライブのゴミ箱へ、端末の控えも消す */
+function closeList(silent){
+  const L = LIST; if(!L) return;
+  LIST = null;
+  if(!L.used && L.owner === ME.email){
+    if(L.receiptId) shotDel(L.receiptId, L.owner);
+    if(L.fid) trashLater(L.fid);
+  }
+  if(!silent) drawRec();
+}
+/* ドライブから受け取った PDF（利用明細）を開く */
+function openPdf(b64){
+  try{
+    const bin = atob(String(b64 || ""));
+    const buf = new Uint8Array(bin.length);
+    for(let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+    if(String.fromCharCode(...buf.slice(0, 5)) !== "%PDF-"){ say("PDF の形が正しくありません。"); return }
+    const url = URL.createObjectURL(new Blob([buf], {type:"application/pdf"}));
+    const a = document.createElement("a");
+    a.href = url; a.target = "_blank"; a.rel = "noopener";
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }catch(e){ say("PDF を開けませんでした。") }
 }
 
 /* ═══════════════ ファイル保存（CSV） ═══════════════ */
@@ -1355,12 +1570,20 @@ function drawRec(){
   /* 1 領収書 */
   const shot = el(`<div class="q">
     <div class="qlab">領収書・レシート</div>
-    <div class="qhint">撮っておくと、台帳の行から見返せます。写真は会社のドライブに保存し、ほかの端末からも見られます。</div>
+    <div class="qhint">撮っておくと、台帳の行から見返せます。写真は会社のドライブに保存し、ほかの端末からも見られます。${editing ? "" : "カードの利用明細（PDF・画像）や利用履歴は「一覧読み込み」で、1件ずつに分けて記録できます。"}</div>
     <div class="shot"><label class="pick"><svg viewBox="0 0 24 24"><path d="M3 8a2 2 0 0 1 2-2h2l1.5-2h7L17 6h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><circle cx="12" cy="12.5" r="3.5"/></svg>撮る・選ぶ
-      <input type="file" accept="image/*" style="display:none"></label><span id="shotHold"></span>
+      <input type="file" accept="image/*" style="display:none"></label>${editing ? "" : `<label class="pick" id="listPick"><svg viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg>一覧読み込み
+      <input type="file" accept="image/*,application/pdf,.pdf" style="display:none"></label>`}<span id="shotHold"></span>
       <button class="ghost" id="ocrGo" style="display:none">文字を読み取る</button></div>
-    <div class="qhint" id="ocrMsg" style="margin:9px 0 0"></div></div>`);
+    <div class="qhint" id="ocrMsg" style="margin:9px 0 0"></div>
+    <div class="qhint" id="listMsg" style="margin:9px 0 0"></div></div>`);
   const fi = shot.querySelector("input");
+  const lp = shot.querySelector("#listPick");
+  if(lp){
+    const li = lp.querySelector("input");
+    li.disabled = !!(LIST && LIST.busy);
+    li.onchange = () => { const f = li.files && li.files[0]; li.value = ""; if(f) listRun(f) };
+  }
   fi.onchange = async () => {
     const f = fi.files && fi.files[0]; if(!f) return;
     const hold = shot.querySelector("#shotHold"); hold.textContent = "読み込み中…";
@@ -1386,8 +1609,14 @@ function drawRec(){
   om.textContent = OCR.msg || "";
   om.style.color = OCR.busy ? "var(--accent-ink)" : "";
   om.style.display = OCR.msg ? "" : "none";
+  const lm = shot.querySelector("#listMsg");
+  const listOn = !!(LIST && !editing && LIST.owner === ME.email);
+  lm.textContent = listOn ? (LIST.msg || "") : "";
+  lm.style.color = listOn && LIST.busy ? "var(--accent-ink)" : "";
+  lm.style.display = listOn && LIST.msg ? "" : "none";
   box.appendChild(shot);
   if(OCR.history && !OCR.busy){ box.appendChild(historyPanel()); setTimeout(drawHistoryBtn) }
+  if(listOn && !LIST.busy && (LIST.rows || []).length){ box.appendChild(listPanel()); setTimeout(drawListBtn) }
   if(REC.receiptId) showEntryPhoto(shot.querySelector("#shotHold"),
     {receiptId:REC.receiptId, photoId: REC.receiptId === REC.origReceiptId ? REC.origPhotoId : null}, false, false,
     () => { if(REC.receiptId !== REC.origReceiptId) discardShot(REC.receiptId); REC.receiptId = null; drawRec() });
@@ -1548,6 +1777,7 @@ async function showEntryPhoto(host, e, small, other, onDel){
     b.textContent = "…"; b.disabled = true;
     const r = await api("receiptImage", {fileId:e.photoId}).catch(err => ({ok:false, message:err.message}));
     if(!r.ok){ b.textContent = "写真"; b.disabled = false; say(r.message || "写真を受け取れませんでした。"); return }
+    if(r.mimeType === "application/pdf"){ b.textContent = "PDF"; b.disabled = false; openPdf(r.data); return }
     const data = "data:" + (r.mimeType || "image/jpeg") + ";base64," + r.data;
     if(!IMG_RE.test(data)){ b.textContent = "写真"; b.disabled = false; say("写真の形が正しくありません。"); return }
     if(!other) await putShot({id:key, data, size:data.length, at:today(), driveId:e.photoId}).catch(()=>{});
@@ -3354,7 +3584,7 @@ function openUser(who){
   DIRTY = !!LS.get("dirty", false);
   ONLINE_OK = null; DRIVE_ERR = ""; PEEK = null;
   Object.keys(OTHERS).forEach(k => delete OTHERS[k]);
-  REC = null; OCR = {busy:false, msg:"", file:""};
+  REC = null; OCR = {busy:false, msg:"", file:""}; LIST = null;
   $("who").textContent = ME.name || ME.email;
   showView("main");
   applyRole(); applyTheme(); drawMeta(); drawYears(); refreshGate();
